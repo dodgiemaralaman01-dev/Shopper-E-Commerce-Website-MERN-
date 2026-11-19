@@ -5,9 +5,10 @@ import remove_icon from '../Assets/cart_cross_icon.png'
 
 
 const CartItems = () => {
-    const {getTotalCartAmount,all_product,cartItems,removeFromCart} = useContext(ShopContext);
+    const {getTotalCartAmount,all_product,cartItems,cartLoadError,removeFromCart} = useContext(ShopContext);
   return (
     <div className='cartitems'>
+        {cartLoadError && <p role="alert">Could not load your saved cart. Your locally stored cart is still available. ({cartLoadError})</p>}
         <div className="cartitems-format-main">
             <p>Products</p>
             <p>Title</p>

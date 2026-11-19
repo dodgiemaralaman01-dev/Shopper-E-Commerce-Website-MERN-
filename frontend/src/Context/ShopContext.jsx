@@ -1,4 +1,5 @@
 import React, { createContext, useEffect, useState } from 'react';
+import { apiUrl, userAuthHeaders } from '../api';
 
 export const ShopContext = createContext(null);
 const CART_STORAGE_KEY = 'shop-cart';
@@ -25,10 +26,11 @@ const ShopContextProvider = (props) => {
     const [all_product,setAll_Product] = useState([]);
     const [allProductsLoading,setAllProductsLoading] = useState(true);
     const [allProductsError,setAllProductsError] = useState(null);
-    const [cartItems,setCartItems] = useState(getDefaultCart);
+    const [cartLoadError,setCartLoadError] = useState(null);
+    const [cartItems,setCartItems] = useState(getInitialCart);
 
     useEffect(()=>{
-        fetch('http://localhost:4000/allproducts')
+        fetch(apiUrl('/allproducts'))
         .then((response)=>{
             if (!response.ok) {
                 throw new Error(`Failed to load products (${response.status})`);
@@ -48,27 +50,36 @@ const ShopContextProvider = (props) => {
         .finally(()=>setAllProductsLoading(false));
 
         if(localStorage.getItem('auth-token')){
-            fetch('http://localhost:4000/getcart',{
+            fetch(apiUrl('/getcart'),{
                 method:'POST',
                 headers:{
                     Accept:'application/form-data',
-                    'auth-token':`${localStorage.getItem('auth-token')}`,
+                    ...userAuthHeaders(),
                     'Content-Type':'application/json',
                 },
                 body:"",
-            }).then((response)=>response.json())
-            .then((data)=>setCartItems(data));
+            }).then((response)=>{
+                if (!response.ok) {
+                    throw new Error(`Failed to load cart (${response.status})`);
+                }
+                return response.json();
+            })
+            .then((data)=>setCartItems(data))
+            .catch((error)=>{
+                console.error('Failed to load cart:', error);
+                setCartLoadError(error.message);
+            });
         }
     },[])
 
     const addToCart = (itemId) =>{
         setCartItems((prev)=>({...prev,[itemId]:prev[itemId]+1}))
         if(localStorage.getItem('auth-token')){
-            fetch('http://localhost:4000/addtocart',{
+            fetch(apiUrl('/addtocart'),{
                 method:'POST',
                 headers:{
                     Accept:'application/form-data',
-                    'auth-token':`${localStorage.getItem('auth-token')}`,
+                    ...userAuthHeaders(),
                     'Content-Type':'application/json',
                 },
                 body:JSON.stringify({"itemId":itemId}),
@@ -81,11 +92,11 @@ const ShopContextProvider = (props) => {
     const removeFromCart = (itemId) =>{
         setCartItems((prev)=>({...prev,[itemId]:prev[itemId]-1}))
         if(localStorage.getItem('auth-token')){
-            fetch('http://localhost:4000/removefromcart',{
+            fetch(apiUrl('/removefromcart'),{
                 method:'POST',
                 headers:{
                     Accept:'application/form-data',
-                    'auth-token':`${localStorage.getItem('auth-token')}`,
+                    ...userAuthHeaders(),
                     'Content-Type':'application/json',
                 },
                 body:JSON.stringify({"itemId":itemId}),
@@ -120,7 +131,7 @@ const ShopContextProvider = (props) => {
         return totalItem;
     }
     
-    const contextValue = {getTotalCartItems, getTotalCartAmount, all_product, allProductsLoading, allProductsError, cartItems, addToCart, removeFromCart};
+    const contextValue = {getTotalCartItems, getTotalCartAmount, all_product, allProductsLoading, allProductsError, cartItems, cartLoadError, addToCart, removeFromCart};
     return(
         <ShopContext.Provider value={contextValue}>
             {props.children}

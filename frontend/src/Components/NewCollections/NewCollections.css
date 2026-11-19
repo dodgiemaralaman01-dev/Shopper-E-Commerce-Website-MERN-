@@ -16,6 +16,10 @@
     border-radius: 10px;
     background-color: #252525;
 }
+.collections-error{
+    color: #b00020;
+    text-align: center;
+}
 .collections{
     display: grid;
     grid-template-columns: 1fr 1fr 1fr 1fr;

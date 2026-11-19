@@ -16,6 +16,10 @@
     border-radius: 10px;
     background-color: #252525;
 }
+.popular-error{
+    color: #b00020;
+    text-align: center;
+}
 .popular-item{
     margin-top: 50px;
     display: flex;

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import './AddProduct.css'
 import upload_area from '../../assets/upload_area.svg'
+import { adminAuthHeaders, apiUrl } from '../../api'
 
 const AddProduct = () => {
 
@@ -20,36 +21,45 @@ const AddProduct = () => {
         setProductDetails({...productDetails,[e.target.name]:e.target.value})
     }
 
+    const [isSubmitting, setIsSubmitting] = useState(false)
+
     const Add_Product = async () => {
-        console.log(productDetails);
-        let responseData;
-        let product = productDetails;
+        if (!image) {
+            alert('Choose a product image before adding it.')
+            return
+        }
 
-        let formData = new FormData();
-        formData.append('product',image);
-
-        await fetch('http://localhost:4000/upload',{
-            method:'POST',
-            headers:{
-                Accept:'application/json',
-            },
-            body:formData,
-        }).then((resp) => resp.json()).then((data)=>{responseData=data})
-
-        if(responseData.success)
-        {
-            product.image = responseData.image_url;
-            console.log(product)
-            await fetch('http://localhost:4000/addproduct',{
-                method:'POST',
-                headers:{
-                    Accept:'application/json',
-                    'Content-Type':'application/json',
-                },
-                body:JSON.stringify(product),
-            }).then((resp)=>resp.json()).then((data)=>{
-                data.success?alert("Product Added"):alert("Failed")
+        setIsSubmitting(true)
+        try {
+            const formData = new FormData()
+            formData.append('product', image)
+            const uploadResponse = await fetch(apiUrl('/upload'), {
+                method: 'POST',
+                headers: adminAuthHeaders(),
+                body: formData,
             })
+            const uploadData = await uploadResponse.json()
+            if (!uploadResponse.ok || !uploadData.success) {
+                throw new Error(uploadData.errors || 'Image upload failed.')
+            }
+
+            const productResponse = await fetch(apiUrl('/addproduct'), {
+                method: 'POST',
+                headers: {
+                    ...adminAuthHeaders(),
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ ...productDetails, image: uploadData.image_url }),
+            })
+            const productData = await productResponse.json()
+            if (!productResponse.ok || !productData.success) {
+                throw new Error(productData.errors || 'Product could not be added.')
+            }
+            alert('Product added.')
+        } catch (error) {
+            alert(error.message || 'Product could not be added.')
+        } finally {
+            setIsSubmitting(false)
         }
     }
 
@@ -83,7 +93,9 @@ const AddProduct = () => {
             </label>
             <input onChange={imageHandler} type="file" name='image' id='file-input' hidden />
         </div>
-        <button onClick={()=>{Add_Product()}} className='addproduct-btn'>ADD</button>
+        <button disabled={isSubmitting} onClick={Add_Product} className='addproduct-btn'>
+            {isSubmitting ? 'ADDING...' : 'ADD'}
+        </button>
     </div>
   )
 }

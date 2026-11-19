@@ -1,271 +1,403 @@
-const port = 4000;
+require("dotenv").config();
+
+const crypto = require("crypto");
 const express = require("express");
-const app = express();
 const mongoose = require("mongoose");
 const jwt = require("jsonwebtoken");
+const bcrypt = require("bcryptjs");
 const multer = require("multer");
-const path = require("path");
 const cors = require("cors");
-const { type } = require("os");
-const { log } = require("console");
+const helmet = require("helmet");
+const rateLimit = require("express-rate-limit");
+const cloudinary = require("cloudinary").v2;
 
-app.use(express.json());
-app.use(cors());
+const app = express();
+const port = process.env.PORT || 4000;
+const jwtSecret = process.env.JWT_SECRET;
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || "http://localhost:3000,http://localhost:5173")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
 
-// Database Connection With MongoDB
-mongoose.connect("mongodb+srv://dodgiemaralaman01:DrumsOfLiberation_10@cluster0.gd6m4yj.mongodb.net/e-commerce");
-
-// API Creation
-
-app.get("/",(req, res) => {
-    res.send("Express App is Running")
-})
-
-// Image Storage Engine
-
-const storage = multer.diskStorage({
-    destination: './upload/images',
-    filename:(req,file,cb)=>{
-        return cb(null,`${file.fieldname}_${Date.now()}${path.extname(file.originalname)}`)
+app.set("trust proxy", 1);
+app.use(helmet());
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
     }
-})
+    return callback(new Error("Origin is not allowed by CORS"));
+  },
+}));
+app.use(express.json({ limit: "1mb" }));
 
-const upload = multer({storage:storage})
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, errors: "Too many attempts. Please try again later." },
+});
 
-// Creating Upload Endpoint for Images
-app.use('/images',express.static('upload/images'))
-
-app.post("/upload",upload.single('product'),(req,res)=>{
-    res.json({
-        success:1,
-        image_url:`http://localhost:${port}/images/${req.file.filename}`
-    })
-})
-
-// Schema for Creating Products
-
-const Product = mongoose.model("Product",{
-    id:{
-        type: Number,
-        required:true,
-    },
-    name:{
-        type:String,
-        required:true,
-    },
-    image:{
-        type:String,
-        required:true,
-    },
-    category:{
-        type:String,
-        required:true,
-    },
-    new_price:{
-        type:Number,
-        required:true,
-    },
-    old_price:{
-        type:Number,
-        required:true,
-    },
-    date:{
-        type:Date,
-        default:Date.now,
-    },
-    available:{
-        type:Boolean,
-        default:true,
-    },
-})
-
-app.post('/addproduct',async (req,res)=>{
-    let products = await Product.find({});
-    let id;
-    if(products.length>0)
-    {
-        let last_product_array = products.slice(-1);
-        let last_product = last_product_array[0];
-        id = last_product.id+1;
+const imageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter(req, file, callback) {
+    const acceptedTypes = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+    if (!acceptedTypes.includes(file.mimetype)) {
+      return callback(new Error("Upload a JPG, PNG, WEBP, or GIF image."));
     }
-    else{
-        id=1;
+    return callback(null, true);
+  },
+});
+
+const Product = mongoose.models.Product || mongoose.model("Product", {
+  id: { type: Number, required: true, unique: true },
+  name: { type: String, required: true },
+  image: { type: String, required: true },
+  category: { type: String, required: true, enum: ["women", "men", "kid"] },
+  new_price: { type: Number, required: true },
+  old_price: { type: Number, required: true },
+  date: { type: Date, default: Date.now },
+  available: { type: Boolean, default: true },
+});
+
+const Users = mongoose.models.Users || mongoose.model("Users", {
+  name: { type: String },
+  email: { type: String, unique: true },
+  password: { type: String },
+  cartData: { type: Object },
+  date: { type: Date, default: Date.now },
+});
+
+const signToken = (payload) => jwt.sign(payload, jwtSecret, { expiresIn: "7d" });
+
+const readBearerToken = (req) => {
+  const authorization = req.get("authorization") || "";
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1] : null;
+};
+
+const requireAdmin = (req, res, next) => {
+  const token = readBearerToken(req);
+  if (!token) {
+    return res.status(401).json({ success: false, errors: "Admin authentication required." });
+  }
+
+  try {
+    const payload = jwt.verify(token, jwtSecret);
+    if (payload.role !== "admin") {
+      return res.status(403).json({ success: false, errors: "Admin access required." });
     }
-    const product = new Product({
-        id:id,
-        name:req.body.name,
-        image:req.body.image,
-        category:req.body.category,
-        new_price:req.body.new_price,
-        old_price:req.body.old_price,
+    req.admin = true;
+    return next();
+  } catch {
+    return res.status(401).json({ success: false, errors: "Admin session is invalid or expired." });
+  }
+};
+
+const requireUser = (req, res, next) => {
+  const token = readBearerToken(req);
+  if (!token) {
+    return res.status(401).json({ errors: "Please authenticate using a valid token." });
+  }
+
+  try {
+    const payload = jwt.verify(token, jwtSecret);
+    if (payload.role !== "user" || !payload.user?.id) {
+      return res.status(401).json({ errors: "Please authenticate using a valid token." });
+    }
+    req.user = payload.user;
+    return next();
+  } catch {
+    return res.status(401).json({ errors: "Please authenticate using a valid token." });
+  }
+};
+
+const isValidPassword = (password) =>
+  typeof password === "string" &&
+  password.length >= 8 &&
+  Buffer.byteLength(password, "utf8") <= 72;
+
+const isBcryptHash = (value) => /^\$2[aby]\$\d{2}\$/.test(value || "");
+
+const safeEqual = (leftValue, rightValue) => {
+  const left = Buffer.from(leftValue);
+  const right = Buffer.from(rightValue);
+  return left.length > 0 && left.length === right.length && crypto.timingSafeEqual(left, right);
+};
+
+app.get("/", (req, res) => {
+  res.send("Express App is Running");
+});
+
+app.get("/health", (req, res) => {
+  const databaseConnected = mongoose.connection.readyState === 1;
+  return res.status(databaseConnected ? 200 : 503).json({
+    status: databaseConnected ? "ok" : "database_disconnected",
+  });
+});
+
+app.post("/admin/login", authLimiter, (req, res) => {
+  const { email, password } = req.body || {};
+  const configuredEmail = process.env.ADMIN_EMAIL || "";
+  const configuredPassword = process.env.ADMIN_PASSWORD || "";
+
+  if (
+    typeof email !== "string" ||
+    typeof password !== "string" ||
+    email.trim().toLowerCase() !== configuredEmail.trim().toLowerCase() ||
+    !safeEqual(password, configuredPassword)
+  ) {
+    return res.status(401).json({ success: false, errors: "Invalid email or password." });
+  }
+
+  res.set("Cache-Control", "no-store");
+  return res.json({ success: true, token: signToken({ role: "admin" }) });
+});
+
+app.post("/upload", requireAdmin, imageUpload.single("product"), async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ success: false, errors: "Choose an image to upload." });
+  }
+
+  const image = await new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      { folder: "shopper/products", resource_type: "image" },
+      (error, result) => {
+        if (error) {
+          return reject(error);
+        }
+        return resolve(result);
+      },
+    );
+    stream.end(req.file.buffer);
+  });
+
+  return res.json({ success: true, image_url: image.secure_url });
+});
+
+app.post("/addproduct", requireAdmin, async (req, res) => {
+  const { name, image, category } = req.body || {};
+  const oldPrice = Number(req.body?.old_price);
+  const newPrice = Number(req.body?.new_price);
+
+  if (
+    typeof name !== "string" ||
+    !name.trim() ||
+    typeof image !== "string" ||
+    !image.trim() ||
+    !["women", "men", "kid"].includes(category) ||
+    !Number.isFinite(oldPrice) ||
+    !Number.isFinite(newPrice) ||
+    oldPrice < 0 ||
+    newPrice < 0
+  ) {
+    return res.status(400).json({ success: false, errors: "Enter valid product details." });
+  }
+
+  const lastProduct = await Product.findOne().sort({ id: -1 });
+  const product = await Product.create({
+    id: (lastProduct?.id || 0) + 1,
+    name: name.trim(),
+    image: image.trim(),
+    category,
+    old_price: oldPrice,
+    new_price: newPrice,
+  });
+
+  return res.json({ success: true, name: product.name });
+});
+
+app.post("/removeproduct", requireAdmin, async (req, res) => {
+  const id = Number(req.body?.id);
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(400).json({ success: false, errors: "A valid product ID is required." });
+  }
+
+  const product = await Product.findOneAndDelete({ id });
+  if (!product) {
+    return res.status(404).json({ success: false, errors: "Product not found." });
+  }
+  return res.json({ success: true });
+});
+
+app.get("/allproducts", async (req, res) => {
+  const products = await Product.find({});
+  return res.json(products);
+});
+
+app.post("/signup", authLimiter, async (req, res) => {
+  const { username, email, password } = req.body || {};
+  if (
+    typeof username !== "string" ||
+    !username.trim() ||
+    typeof email !== "string" ||
+    !email.trim() ||
+    !isValidPassword(password)
+  ) {
+    return res.status(400).json({
+      success: false,
+      errors: "Enter your name and email, and use a password of at least 8 characters.",
     });
-    console.log(product);
-    await product.save();
-    console.log("Saved");
-    res.json({
-        success:true,
-        name:req.body.name,
-    })
-})
+  }
 
-// Creating API for Deleting Products
-app.post('/removeproduct',async (req,res)=>{
-    await Product.findOneAndDelete({id:req.body.id});
-    console.log("Removed");
-    res.json({
-        success:true,
-        name:req.body.name,
-    })
-})
+  const normalizedEmail = email.trim().toLowerCase();
+  if (await Users.findOne({ email: normalizedEmail })) {
+    return res.status(409).json({
+      success: false,
+      errors: "An account already exists with that email address.",
+    });
+  }
 
-// Creating API for getting all products
-app.get('/allproducts',async (req,res)=>{
-    let products = await Product.find({});
-    console.log("All Products Fetched");
-    res.send(products);
-})
+  const cartData = {};
+  for (let index = 0; index <= 300; index += 1) {
+    cartData[index] = 0;
+  }
 
-// Schema Creating For User Model
+  const user = await Users.create({
+    name: username.trim(),
+    email: normalizedEmail,
+    password: await bcrypt.hash(password, 12),
+    cartData,
+  });
 
-const Users = mongoose.model('Users',{
-    name:{
-        type:String,
-    },
-    email:{
-        type:String,
-        unique:true,
-    },
-    password:{
-        type:String,
-    },
-    cartData:{
-        type:Object,
-    },
-    date:{
-        type:Date,
-        default:Date.now,
-    }
-})
+  return res.json({
+    success: true,
+    token: signToken({ user: { id: user.id }, role: "user" }),
+  });
+});
 
-// Creating Endpoint For Registering the User
-app.post('/signup',async (req,res)=>{
+app.post("/login", authLimiter, async (req, res) => {
+  const { email, password } = req.body || {};
+  if (typeof email !== "string" || typeof password !== "string") {
+    return res.status(400).json({ success: false, errors: "Enter your email and password." });
+  }
 
+  const user = await Users.findOne({ email: email.trim().toLowerCase() });
+  if (!user) {
+    return res.status(401).json({ success: false, errors: "Invalid email or password." });
+  }
 
-    let check = await Users.findOne({email:req.body.email});
-    if (check) {
-        return res.status(400).json({success:false,errors:"existing user found with same email address"})
-    }
-    let cart = {};
-    for (let i = 0; i < 300; i++) {
-        cart[i]=0;
-    }
-    const user = new Users({
-        name:req.body.username,
-        email:req.body.email,
-        password:req.body.password,
-        cartData:cart,
-    })
+  const storedPasswordIsHashed = isBcryptHash(user.password);
+  const passwordMatches = storedPasswordIsHashed
+    ? await bcrypt.compare(password, user.password)
+    : password === user.password;
 
+  if (!passwordMatches) {
+    return res.status(401).json({ success: false, errors: "Invalid email or password." });
+  }
+
+  if (!storedPasswordIsHashed) {
+    user.password = await bcrypt.hash(password, 12);
     await user.save();
+  }
 
-    const data = {
-        user:{
-            id:user.id
-        }
-    }
+  return res.json({
+    success: true,
+    token: signToken({ user: { id: user.id }, role: "user" }),
+  });
+});
 
-    const token = jwt.sign(data,'secret_ecom');
-    res.json({success:true,token})
-})
+app.get("/newcollections", async (req, res) => {
+  const products = await Product.find({});
+  return res.json(products.slice(1).slice(-8));
+});
 
-// Creating Endpoint for User Login
-app.post('/login',async (req,res)=>{
-    let user = await Users.findOne({email:req.body.email});
-    if (user) {
-        const passCompare = req.body.password === user.password;
-        if (passCompare) {
-            const data = {
-                user:{
-                    id:user.id
-                }
-            }
-            const token = jwt.sign(data,'secret_ecom');
-            res.json({success:true,token});
-        }
-        else{
-            res.json({success:false,errors:"Wrong Password"})
-        }
-    }
-    else{
-        res.json({success:false,errors:"Wrong Email Id"})
-    }
-})
+app.get("/popularinwomen", async (req, res) => {
+  const products = await Product.find({ category: "women" });
+  return res.json(products.slice(0, 4));
+});
 
-// Creating Endpoint For New Collection Data
-app.get('/newcollections',async (req,res)=>{
-    let product = await Product.find({});
-    let newcollection = product.slice(1).slice(-8);
-    console.log("New Collection Fetched");
-    res.send(newcollection);
-})
+app.post("/addtocart", requireUser, async (req, res) => {
+  const itemId = String(req.body?.itemId);
+  const user = await Users.findById(req.user.id);
+  if (!user) {
+    return res.status(404).json({ errors: "User not found." });
+  }
 
-// Creating Endpoint For Popular in Women Section
-app.get('/popularinwomen',async (req,res)=>{
-    let products = await Product.find({category:"women"})
-    let popular_in_women = products.slice(0,4);
-    console.log("Popular in women fetched");
-    res.send(popular_in_women);
-})
+  user.cartData = user.cartData || {};
+  user.cartData[itemId] = (Number(user.cartData[itemId]) || 0) + 1;
+  await user.save();
+  return res.json({ success: true });
+});
 
-// Creating Middleware to Fetch User
-    const fetchUser = async (req,res,next)=>{
-        const token = req.header('auth-token');
-        if (!token) {
-            res.status(401).send({errors:"Please authenticate using valid token."})
-        }
-        else{
-            try {
-                const data = jwt.verify(token,'secret_ecom');
-                req.user = data.user;
-                next();
-            } catch (error) {
-                res.status(401).send({errors:"please authenticate using a valid token"})
-            }
-        }
-    }
+app.post("/removefromcart", requireUser, async (req, res) => {
+  const itemId = String(req.body?.itemId);
+  const user = await Users.findById(req.user.id);
+  if (!user) {
+    return res.status(404).json({ errors: "User not found." });
+  }
 
-// Creating Endpoint For Adding Products in CartData
-app.post('/addtocart',fetchUser,async (req,res)=>{
-    console.log("Added",req.body.itemId);
-    let userData = await Users.findOne({_id:req.user.id});
-    userData.cartData[req.body.itemId] += 1;
-    await Users.findOneAndUpdate({_id:req.user.id},{cartData:userData.cartData});
-    res.send("Added")
-})
+  user.cartData = user.cartData || {};
+  user.cartData[itemId] = Math.max(0, (Number(user.cartData[itemId]) || 0) - 1);
+  await user.save();
+  return res.json({ success: true });
+});
 
-// Creating Endpoint to Remove Product From CartData
-app.post('/removefromcart',fetchUser,async (req,res)=>{
-    console.log("Removed",req.body.itemId);
-    let userData = await Users.findOne({_id:req.user.id});
-    if(userData.cartData[req.body.itemId]>0)
-    userData.cartData[req.body.itemId] -= 1;
-    await Users.findOneAndUpdate({_id:req.user.id},{cartData:userData.cartData});
-    res.send("Removed")
-})
+app.post("/getcart", requireUser, async (req, res) => {
+  const user = await Users.findById(req.user.id);
+  if (!user) {
+    return res.status(404).json({ errors: "User not found." });
+  }
+  return res.json(user.cartData || {});
+});
 
-// Creating Endpoint to get CartData
-app.post('/getcart',fetchUser,async (req,res)=>{
-    console.log("GetCart");
-    let userData = await Users.findOne({_id:req.user.id});
-    res.json(userData.cartData);
-})
+app.use((error, req, res, next) => {
+  if (res.headersSent) {
+    return next(error);
+  }
 
-app.listen(port,(error) =>  {
-    if(!error){
-        console.log("Server Running on Port "+port);
-    }
-    else
-    {
-        console.log("Error : "+error);
-    }
-})
+  if (error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE") {
+    return res.status(413).json({ success: false, errors: "Images must be 5 MB or smaller." });
+  }
+
+  if (error.message === "Origin is not allowed by CORS") {
+    return res.status(403).json({ success: false, errors: error.message });
+  }
+  if (error.message.startsWith("Upload a ")) {
+    return res.status(400).json({ success: false, errors: error.message });
+  }
+  if (error.status === 400) {
+    return res.status(400).json({ success: false, errors: "Invalid request." });
+  }
+
+  console.error("API request failed:", error.message);
+  return res.status(500).json({ success: false, errors: "Internal server error." });
+});
+
+const startServer = async () => {
+  if (!process.env.MONGODB_URI) {
+    throw new Error("MONGODB_URI is required.");
+  }
+  if (!jwtSecret || jwtSecret.length < 32) {
+    throw new Error("JWT_SECRET must be at least 32 characters.");
+  }
+  if (!process.env.ADMIN_EMAIL || !process.env.ADMIN_PASSWORD || process.env.ADMIN_PASSWORD.length < 16) {
+    throw new Error("Set ADMIN_EMAIL and an ADMIN_PASSWORD of at least 16 characters.");
+  }
+  if (!process.env.CLOUDINARY_URL) {
+    throw new Error("CLOUDINARY_URL is required for persistent product images.");
+  }
+  if (process.env.NODE_ENV === "production" && !process.env.ALLOWED_ORIGINS) {
+    throw new Error("ALLOWED_ORIGINS is required in production.");
+  }
+
+  await mongoose.connect(process.env.MONGODB_URI);
+  return app.listen(port, () => {
+    console.log(`Server running on port ${port}.`);
+  });
+};
+
+if (require.main === module) {
+  startServer().catch((error) => {
+    const databaseUri = process.env.MONGODB_URI;
+    const safeMessage = databaseUri
+      ? String(error.message).replace(databaseUri, "[configured MongoDB URI]")
+      : error.message;
+    console.error("API startup failed:", safeMessage);
+    process.exit(1);
+  });
+}
+
+module.exports = app;
